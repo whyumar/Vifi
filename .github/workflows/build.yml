@@ -114,11 +114,29 @@ jobs:
             dist/ViFi-portable-windows-x64.zip
             dist/ViFi-*-setup.exe
 
+      - name: Read version
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # Publishes (or refreshes) the release for the version in Cargo.toml. The tag is created by
+      # GitHub on the pushed commit, so no manual tagging is needed.
       - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          tag_name: v${{ env.VERSION }}
+          name: ViFi ${{ env.VERSION }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
+          body: |
+            **Download**
+            - `ViFi-${{ env.VERSION }}-setup.exe`: installer (recommended)
+            - `ViFi-portable-windows-x64.zip`: portable, keeps its settings next to the exe
+            - `vifi.exe`: the bare program (proxy mode and per-device data also need the `engine` folder from the zip)
+
+            Run as administrator (the app asks for it). See the README for how to verify the leak protection on your own PC.
+            This is a first release: it passed the automated tests on Windows but has had little real-world testing.
           files: |
             dist/vifi.exe
             dist/ViFi-portable-windows-x64.zip
