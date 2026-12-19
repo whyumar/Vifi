@@ -36,9 +36,6 @@ windows = { version = "=0.58.0", features = [
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
 
-[target.'cfg(windows)'.build-dependencies]
-embed-resource = "2"
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(vifi_check_win)'] }
 

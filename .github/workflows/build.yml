@@ -7,73 +7,110 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
   TUN2SOCKS_VERSION: v2.5.2
   WINTUN_VERSION: "0.14.1"
   WINDIVERT_VERSION: "2.2.2"
 
 jobs:
-  test:
+  build:
     runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --release
-      - run: cargo clippy --release -- -D warnings
-        continue-on-error: true
-
-  package:
-    needs: test
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release
-
-      - name: Download optional components
+    defaults:
+      run:
         shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Every cargo step posts the interesting part of its output as an annotation, so a failure
+      # can be read from the run summary without downloading logs.
+      - name: Test
         run: |
-          $ErrorActionPreference = 'Stop'
+          cargo test --release 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            $hits = (Select-String -Path test.log -Pattern '^error|panicked|FAILED|failed|LNK|CVT' -Context 0,5 | ForEach-Object { $_.ToString() }) -join "`n"
+            $msg = ($hits + "`n---- tail ----`n" + ((Get-Content test.log -Tail 40) -join "`n"))
+            if ($msg.Length -gt 6000) { $msg = $msg.Substring(0, 6000) }
+            $msg = $msg.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Host "::error title=cargo test failed::$msg"
+            exit 1
+          }
+
+      - name: Build release exe
+        run: |
+          cargo build --release 2>&1 | Tee-Object -FilePath build.log
+          if ($LASTEXITCODE -ne 0) {
+            $msg = ((Select-String -Path build.log -Pattern '^error|LNK|CVT' -Context 0,6 | ForEach-Object { $_.ToString() }) -join "`n")
+            if ($msg.Length -gt 6000) { $msg = $msg.Substring(0, 6000) }
+            $msg = $msg.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Host "::error title=cargo build failed::$msg"
+            exit 1
+          }
+
+      # Optional components. A failed download only disables the feature that needs it.
+      - name: Download optional components
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           New-Item -ItemType Directory -Force engine-src | Out-Null
-          Invoke-WebRequest "https://github.com/xjasonlyu/tun2socks/releases/download/$env:TUN2SOCKS_VERSION/tun2socks-windows-amd64.zip" -OutFile engine-src/t2s.zip
-          Invoke-WebRequest "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" -OutFile engine-src/wintun.zip
-          Invoke-WebRequest "https://github.com/basil00/WinDivert/releases/download/v$env:WINDIVERT_VERSION/WinDivert-$env:WINDIVERT_VERSION-A.zip" -OutFile engine-src/windivert.zip
-          Expand-Archive engine-src/t2s.zip engine-src/t2s -Force
-          Expand-Archive engine-src/wintun.zip engine-src/wintun -Force
-          Expand-Archive engine-src/windivert.zip engine-src/windivert -Force
+          try {
+            gh release download $env:TUN2SOCKS_VERSION -R xjasonlyu/tun2socks -p 'tun2socks-windows-amd64*.zip' -D engine-src --clobber
+            Get-ChildItem engine-src -Filter 'tun2socks-windows-amd64*.zip' | Select-Object -First 1 | ForEach-Object { Expand-Archive $_.FullName engine-src/t2s -Force }
+          } catch { Write-Host "::warning::tun2socks download failed: $_" }
+          try {
+            Invoke-WebRequest "https://www.wintun.net/builds/wintun-$env:WINTUN_VERSION.zip" -OutFile engine-src/wintun.zip
+            Expand-Archive engine-src/wintun.zip engine-src/wintun -Force
+          } catch { Write-Host "::warning::Wintun download failed: $_" }
+          try {
+            gh release download "v$env:WINDIVERT_VERSION" -R basil00/WinDivert -p 'WinDivert-*-A.zip' -D engine-src --clobber
+            Get-ChildItem engine-src -Filter 'WinDivert-*.zip' | Select-Object -First 1 | ForEach-Object { Expand-Archive $_.FullName engine-src/windivert -Force }
+          } catch { Write-Host "::warning::WinDivert download failed: $_" }
+          Get-ChildItem engine-src -Recurse -File | Select-Object -First 60 FullName | Format-Table -HideTableHeaders
 
       - name: Stage files
-        shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          function Pick($root, $filter, $match) {
+            if (-not (Test-Path $root)) { return $null }
+            $f = Get-ChildItem $root -Recurse -Filter $filter -ErrorAction SilentlyContinue
+            if ($match) { $f = $f | Where-Object { $_.FullName -match $match } }
+            return ($f | Select-Object -First 1)
+          }
+          $t2s = Pick 'engine-src/t2s' 'tun2socks*.exe' $null
+          $wt = Pick 'engine-src/wintun' 'wintun.dll' 'amd64'
+          $wd = Pick 'engine-src/windivert' 'WinDivert.dll' 'x64'
+          $wds = Pick 'engine-src/windivert' 'WinDivert64.sys' $null
           foreach ($d in 'dist/vifi-installed', 'dist/ViFi-portable') {
             New-Item -ItemType Directory -Force "$d/engine" | Out-Null
             Copy-Item target/release/vifi.exe $d
             Copy-Item LICENSE $d
             Copy-Item README.md $d
-            Copy-Item (Get-ChildItem engine-src/t2s -Recurse -Filter 'tun2socks*.exe' | Select-Object -First 1).FullName "$d/engine/tun2socks.exe"
-            Copy-Item engine-src/wintun/wintun/bin/amd64/wintun.dll "$d/engine/wintun.dll"
-            Copy-Item (Get-ChildItem engine-src/windivert -Recurse -Filter 'WinDivert.dll' | Where-Object FullName -match 'x64' | Select-Object -First 1).FullName "$d/engine/WinDivert.dll"
-            Copy-Item (Get-ChildItem engine-src/windivert -Recurse -Filter 'WinDivert64.sys' | Select-Object -First 1).FullName "$d/engine/WinDivert64.sys"
+            if ($t2s) { Copy-Item $t2s.FullName "$d/engine/tun2socks.exe" } else { Write-Host '::warning::tun2socks missing: proxy mode unavailable' }
+            if ($wt) { Copy-Item $wt.FullName "$d/engine/wintun.dll" } else { Write-Host '::warning::wintun missing: proxy mode unavailable' }
+            if ($wd -and $wds) { Copy-Item $wd.FullName "$d/engine/WinDivert.dll"; Copy-Item $wds.FullName "$d/engine/WinDivert64.sys" } else { Write-Host '::warning::WinDivert missing: per-device counters unavailable' }
           }
           # The portable build keeps all data next to the exe.
           New-Item -ItemType File dist/ViFi-portable/portable.flag | Out-Null
           Compress-Archive -Path dist/ViFi-portable -DestinationPath dist/ViFi-portable-windows-x64.zip
+          Copy-Item target/release/vifi.exe dist/vifi.exe
 
       - name: Build installer
-        shell: pwsh
         run: |
-          choco install innosetup --no-progress -y
+          choco install innosetup --no-progress -y | Out-Null
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$v" packaging\vifi.iss
+          if ($LASTEXITCODE -ne 0) { Write-Host '::error title=Installer build failed::Inno Setup returned an error'; exit 1 }
+          Get-ChildItem dist | Format-Table Name, Length
 
       - uses: actions/upload-artifact@v4
         with:
           name: vifi-windows
           path: |
+            dist/vifi.exe
             dist/ViFi-portable-windows-x64.zip
             dist/ViFi-*-setup.exe
 
@@ -81,6 +118,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: |
+            dist/vifi.exe
             dist/ViFi-portable-windows-x64.zip
             dist/ViFi-*-setup.exe
